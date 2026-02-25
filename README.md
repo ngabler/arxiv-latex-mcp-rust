@@ -1,49 +1,60 @@
-# arxiv-latex MCP Server
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
-[![GitHub Release](https://img.shields.io/github/v/release/takashiishida/arxiv-latex-mcp)](https://github.com/takashiishida/arxiv-latex-mcp/releases)
-[![Trust Score](https://archestra.ai/mcp-catalog/api/badge/quality/takashiishida/arxiv-latex-mcp)](https://archestra.ai/mcp-catalog/takashiishida__arxiv-latex-mcp)
+# arxiv-latex-mcp
 
+Rust-native MCP server for fetching and flattening arXiv LaTeX sources.
 
-An MCP server that enables [Claude Desktop](https://claude.ai/download), [Claude Code](https://docs.anthropic.com/en/docs/claude-code), [Cursor](https://www.cursor.com/), or other MCP clients to directly access and process arXiv papers by fetching the LaTeX source. It uses [arxiv-to-prompt](https://github.com/takashiishida/arxiv-to-prompt) under the hood to handle downloading and processing the LaTeX.
+## Features
 
-Why use the LaTeX source instead of uploading PDFs? Many PDF chat applications often struggle with mathematical content and equation-heavy papers. By utilizing the original LaTeX source code from arXiv papers, the LLM can accurately understand and handle equations and notations. This approach is particularly valuable for fields like computer science, mathematics, and engineering where precise interpretation of mathematical expressions is crucial.
+- MCP server over stdio using the Rust MCP SDK (`rmcp`)
+- Tools:
+  - `get_paper_prompt`
+  - `get_paper_abstract`
+  - `list_paper_sections`
+  - `get_paper_section`
+- Core arXiv pipeline in `crates/arxiv_to_prompt_rs`:
+  - download `https://arxiv.org/e-print/{id}`
+  - safe tar extraction (rejects absolute paths, `..`, and symlink/hardlink entries)
+  - main TeX detection via `\\documentclass`
+  - recursive flattening of `\\input{}` / `\\include{}`
+  - abstract extraction and section parsing helpers
 
-## Installation
+## Workspace layout
 
-If you are using Claude Desktop, you can utilize Desktop Extensions by double-clicking on the .dxt file to install.
-Download the .dxt file from [here](https://github.com/takashiishida/arxiv-latex-mcp/releases/).
-Supported on macOS and Windows (Windows support is experimental).
+- `crates/arxiv_latex_mcp` - MCP server binary (`arxiv-latex-mcp`)
+- `crates/arxiv_to_prompt_rs` - Rust arXiv/LaTeX processing library
+- `packaging/mcpb/manifest.json` - MCP bundle manifest
 
-Otherwise, you can manually add the following configuration to your config file:
-```json
-{
-  "mcpServers": {
-      "arxiv-latex-mcp": {
-          "command": "uv",
-          "args": [
-              "--directory",
-              "/ABSOLUTE/PATH/TO/arxiv-latex-mcp",
-              "run",
-              "server/main.py"
-          ]
-      }
-  }
-}
+## Build
+
+```bash
+cargo build --release
 ```
 
-You may need to replace the `command` field with the full path of `uv`: check this by running `which uv` (MacOS/Linux) or `where uv` (Windows).
+Binary path:
 
-Restart the application after saving the above.
+```bash
+./target/release/arxiv-latex-mcp
+```
 
-For Claude Desktop, click on the hammer icon, and you should see the following in the list of "Available MCP tools":
-- `get_paper_prompt` — Get the full flattened LaTeX of a paper
-- `get_paper_abstract` — Get just the abstract
-- `list_paper_sections` — List section headings of a paper
-- `get_paper_section` — Get a specific section by path
+## Run tests
 
-## Example
-Try asking questions about a paper from arXiv, e.g., "Explain the first theorem in 2202.00395"
+```bash
+cargo test --workspace
+```
 
-<div align="center">
-  <img src="example.png" alt="Example of using arXiv LaTeX MCP with Claude Desktop" width="600">
-</div>
+## Create MCP bundle (.mcpb)
+
+```bash
+./scripts/package_mcpb.sh
+```
+
+Bundle output:
+
+```bash
+dist/arxiv-latex-mcp.mcpb
+```
+
+## Environment variables
+
+- `ARXIV_LATEX_MCP_CACHE_DIR`: persistent cache directory
+- `ARXIV_LATEX_MCP_USE_CACHE`: `1|true` to reuse cache, `0|false` to force fresh download
+- `ARXIV_LATEX_MCP_MAX_SOURCE_BYTES`: extracted source size limit in bytes

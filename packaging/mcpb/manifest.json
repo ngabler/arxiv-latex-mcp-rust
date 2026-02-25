@@ -2,7 +2,7 @@
   "dxt_version": "0.1",
   "name": "arxiv-latex-mcp",
   "version": "0.2.1",
-  "description": "MCP server that uses arxiv-to-prompt to fetch and process arXiv LaTeX sources for precise interpretation of mathematical expressions in scientific papers.",
+  "description": "MCP server that fetches and flattens arXiv LaTeX sources for precise interpretation of mathematical expressions in scientific papers.",
   "author": {
     "name": "Takashi Ishida",
     "url": "https://takashiishida.github.io"
@@ -10,16 +10,12 @@
   "homepage": "https://github.com/takashiishida/arxiv-latex-mcp",
   "documentation": "https://github.com/takashiishida/arxiv-latex-mcp",
   "server": {
-    "type": "python",
-    "entry_point": "server/main.py",
+    "type": "binary",
+    "entry_point": "server/arxiv-latex-mcp",
     "mcp_config": {
-      "command": "python3",
-      "args": [
-        "${__dirname}/server/main.py"
-      ],
-      "env": {
-        "PYTHONPATH": "${__dirname}/server/lib"
-      }
+      "command": "server/arxiv-latex-mcp",
+      "args": [],
+      "env": {}
     }
   },
   "license": "MIT",
@@ -29,9 +25,7 @@
   },
   "compatibility": {
     "claude_desktop": ">=0.11.4",
-    "platforms": ["darwin", "win32"],
-    "runtimes": {
-      "python": ">=3.10"
-    }
+    "platforms": ["darwin", "win32", "linux"],
+    "runtimes": {}
   }
 }

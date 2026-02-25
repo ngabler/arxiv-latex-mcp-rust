@@ -1,3 +1,6 @@
-server/lib/
-server/__pycache__/
+target/
+**/*.rs.bk
+dist/
+*.mcpb
 *.dxt
+.DS_Store
