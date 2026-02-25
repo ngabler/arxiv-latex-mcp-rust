@@ -41,7 +41,7 @@ impl Default for ProcessOptions {
     fn default() -> Self {
         Self {
             // Match `arxiv-to-prompt` defaults.
-            keep_comments: false,
+            keep_comments: true,
             remove_appendix_section: false,
             figure_paths_only: false,
             abstract_only: false,
@@ -51,6 +51,28 @@ impl Default for ProcessOptions {
             max_source_bytes: 256 * 1024 * 1024,
         }
     }
+}
+
+fn finalize_processed_latex(mut merged: String, opts: &ProcessOptions) -> Result<String> {
+    if !opts.keep_comments || opts.abstract_only {
+        merged = latex::strip_comments(&merged);
+    }
+
+    if opts.remove_appendix_section {
+        merged = latex::remove_appendix_section(&merged);
+    }
+
+    if opts.abstract_only {
+        return latex::extract_abstract(&merged)
+            .ok_or_else(|| ArxivToPromptError::Parse("abstract not found".into()));
+    }
+
+    if opts.figure_paths_only {
+        let figs = latex::extract_figure_paths(&merged);
+        return Ok(figs.join("\n"));
+    }
+
+    Ok(merged)
 }
 
 /// Process LaTeX source from arXiv and return a flattened LaTeX string (or abstract / figures).
@@ -79,26 +101,35 @@ pub async fn process_latex_source(arxiv_id: &str, opts: &ProcessOptions) -> Resu
     let source_path = source_dir.path();
 
     let main_tex = latex::detect_main_tex(source_path)?;
-    let mut merged = latex::flatten_latex(source_path, &main_tex, opts.keep_comments)?;
+    let merged = latex::flatten_latex(source_path, &main_tex, opts.keep_comments)?;
+    finalize_processed_latex(merged, opts)
+}
 
-    if !opts.keep_comments {
-        // `flatten_latex` already strips comments per-file, but run a final pass for safety.
-        merged = latex::strip_comments(&merged);
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn process_options_default_keep_comments_true() {
+        let opts = ProcessOptions::default();
+        assert!(opts.keep_comments);
     }
 
-    if opts.remove_appendix_section {
-        merged = latex::remove_appendix_section(&merged);
-    }
+    #[test]
+    fn process_abstract_only_strips_comments_even_when_keep_comments_true() {
+        let input = r#"\begin{abstract}
+This is visible.
+% hidden comment line
+\end{abstract}"#
+            .to_string();
+        let opts = ProcessOptions {
+            keep_comments: true,
+            abstract_only: true,
+            ..Default::default()
+        };
 
-    if opts.abstract_only {
-        return latex::extract_abstract(&merged)
-            .ok_or_else(|| ArxivToPromptError::Parse("abstract not found".into()));
+        let out = finalize_processed_latex(input, &opts).expect("abstract extracted");
+        assert!(out.contains("This is visible."));
+        assert!(!out.contains('%'));
     }
-
-    if opts.figure_paths_only {
-        let figs = latex::extract_figure_paths(&merged);
-        return Ok(figs.join("\n"));
-    }
-
-    Ok(merged)
 }

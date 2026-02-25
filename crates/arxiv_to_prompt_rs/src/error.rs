@@ -10,6 +10,9 @@ pub enum ArxivToPromptError {
     #[error("network error: {0}")]
     Http(#[from] reqwest::Error),
 
+    #[error("source not available for arXiv paper: {0}")]
+    SourceUnavailable(String),
+
     #[error("archive error: {0}")]
     Archive(String),
 

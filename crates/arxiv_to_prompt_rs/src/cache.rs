@@ -1,9 +1,11 @@
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use fs2::FileExt;
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
+use walkdir::WalkDir;
 
 use crate::{arxiv, ArxivToPromptError, Result};
 
@@ -63,17 +65,60 @@ fn cached_paper_dir(cache_root: &Path, arxiv_id: &str) -> PathBuf {
     cache_root.join("sources").join(key)
 }
 
+fn cache_has_tex_files(dir: &Path) -> bool {
+    WalkDir::new(dir)
+        .into_iter()
+        .filter_map(|e| e.ok())
+        .any(|entry| {
+            entry.file_type().is_file()
+                && entry.path().extension().and_then(|s| s.to_str()) == Some("tex")
+        })
+}
+
 fn is_cache_complete(dir: &Path) -> bool {
-    dir.join(COMPLETE_MARKER).is_file()
+    dir.join(COMPLETE_MARKER).is_file() && cache_has_tex_files(dir)
+}
+
+fn ensure_has_tex_files(dir: &Path) -> Result<()> {
+    if cache_has_tex_files(dir) {
+        return Ok(());
+    }
+    Err(ArxivToPromptError::Archive(
+        "downloaded archive does not contain any .tex files".into(),
+    ))
+}
+
+fn make_backup_dir(final_dir: &Path) -> PathBuf {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let file_name = final_dir
+        .file_name()
+        .and_then(|v| v.to_str())
+        .unwrap_or("cache");
+    final_dir
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(format!("{file_name}.old.{timestamp}"))
+}
+
+struct LockGuard<'a> {
+    file: &'a fs::File,
+}
+
+impl Drop for LockGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
 }
 
 /// Materialize the arXiv source tree.
 ///
 /// - If `use_cache` is false, downloads + extracts into a temp dir.
 /// - If `use_cache` is true, uses a stable disk cache (hashed by arxiv_id).
-///
-/// The caller is responsible for processing files; no paths escape protection is handled
-/// inside `unpack_tarball`.
 pub async fn materialize_source_dir(
     arxiv_id: &str,
     cache_dir: Option<&PathBuf>,
@@ -84,6 +129,7 @@ pub async fn materialize_source_dir(
         let tmp = TempDir::new()?;
         let bytes = arxiv::download_source_tarball(arxiv_id).await?;
         unpack_tarball(&bytes, tmp.path(), max_source_bytes)?;
+        ensure_has_tex_files(tmp.path())?;
         return Ok(SourceDir::Temp(tmp));
     }
 
@@ -98,24 +144,14 @@ pub async fn materialize_source_dir(
         .read(true)
         .write(true)
         .open(&lock_path)?;
-
-    // Block until we acquire the lock.
     lock_file.lock_exclusive()?;
+    let _lock_guard = LockGuard { file: &lock_file };
 
     let final_dir = cached_paper_dir(&cache_root, arxiv_id);
-
-    // Fast-path: completed cache exists.
     if final_dir.exists() && is_cache_complete(&final_dir) {
-        let _ = lock_file.unlock();
         return Ok(SourceDir::Cached(final_dir));
     }
 
-    // Remove any partial/corrupt directory.
-    if final_dir.exists() {
-        let _ = fs::remove_dir_all(&final_dir);
-    }
-
-    // Create staging directory.
     let key = cache_key_for_id(arxiv_id);
     let staging = tempfile::Builder::new()
         .prefix(&format!("{key}_"))
@@ -123,25 +159,119 @@ pub async fn materialize_source_dir(
 
     let bytes = arxiv::download_source_tarball(arxiv_id).await?;
     unpack_tarball(&bytes, staging.path(), max_source_bytes)?;
+    ensure_has_tex_files(staging.path())?;
 
-    // Mark complete.
-    fs::write(staging.path().join(COMPLETE_MARKER), b"ok")?;
+    fs::write(staging.path().join(COMPLETE_MARKER), b"ok\n")?;
     fs::write(staging.path().join("arxiv_id.txt"), arxiv_id.as_bytes())?;
 
-    // Atomically publish.
-    // On Windows, rename over an existing directory fails; we removed earlier.
-    fs::rename(staging.path(), &final_dir)
-        .map_err(|e| ArxivToPromptError::Cache(format!("failed to publish cache: {e}")))?;
+    let mut backup_dir: Option<PathBuf> = None;
+    if final_dir.exists() {
+        let backup = make_backup_dir(&final_dir);
+        fs::rename(&final_dir, &backup).map_err(|e| {
+            ArxivToPromptError::Cache(format!("failed to prepare cache backup: {e}"))
+        })?;
+        backup_dir = Some(backup);
+    }
 
-    // staging TempDir is now invalid; prevent drop cleanup.
-    std::mem::forget(staging);
-
-    let _ = lock_file.unlock();
-    Ok(SourceDir::Cached(final_dir))
+    match fs::rename(staging.path(), &final_dir) {
+        Ok(()) => {
+            if let Some(backup) = &backup_dir {
+                let _ = fs::remove_dir_all(backup);
+            }
+            // staging TempDir is now invalid; prevent drop cleanup.
+            std::mem::forget(staging);
+            Ok(SourceDir::Cached(final_dir))
+        }
+        Err(e) => {
+            if let Some(backup) = backup_dir {
+                if !final_dir.exists() {
+                    match fs::rename(&backup, &final_dir) {
+                        Ok(()) => {
+                            return Err(ArxivToPromptError::Cache(format!(
+                                "failed to publish cache; rolled back to previous cache: {e}"
+                            )));
+                        }
+                        Err(rollback_err) => {
+                            return Err(ArxivToPromptError::Cache(format!(
+                                "failed to publish cache and rollback failed: {e}; rollback error: {rollback_err}"
+                            )));
+                        }
+                    }
+                }
+            }
+            Err(ArxivToPromptError::Cache(format!(
+                "failed to publish cache: {e}"
+            )))
+        }
+    }
 }
 
 fn is_gzip(bytes: &[u8]) -> bool {
     bytes.get(0..2) == Some(&[0x1f, 0x8b])
+}
+
+fn unpack_archive<R: Read>(
+    archive: &mut tar::Archive<R>,
+    dest_dir: &Path,
+    max_source_bytes: u64,
+) -> Result<()> {
+    use std::path::Component;
+
+    let mut total: u64 = 0;
+    for entry in archive
+        .entries()
+        .map_err(|e| ArxivToPromptError::Archive(e.to_string()))?
+    {
+        let mut entry = entry.map_err(|e| ArxivToPromptError::Archive(e.to_string()))?;
+        let path = entry
+            .path()
+            .map_err(|e| ArxivToPromptError::Archive(e.to_string()))?
+            .into_owned();
+
+        if path.is_absolute()
+            || path
+                .components()
+                .any(|c| matches!(c, Component::ParentDir | Component::Prefix(_)))
+        {
+            return Err(ArxivToPromptError::Archive(format!(
+                "unsafe path in tar archive: {}",
+                path.display()
+            )));
+        }
+
+        let et = entry.header().entry_type();
+        if et.is_symlink() || et.is_hard_link() {
+            return Err(ArxivToPromptError::Archive(format!(
+                "link entry in tar archive is not allowed: {}",
+                path.display()
+            )));
+        }
+
+        let outpath = dest_dir.join(&path);
+        if et.is_dir() {
+            fs::create_dir_all(&outpath)?;
+            continue;
+        }
+
+        if et.is_file() {
+            total = total
+                .checked_add(entry.size())
+                .ok_or_else(|| ArxivToPromptError::Archive("size overflow".into()))?;
+            if total > max_source_bytes {
+                return Err(ArxivToPromptError::Archive(format!(
+                    "decompressed archive exceeds limit ({total} > {max_source_bytes})"
+                )));
+            }
+
+            if let Some(parent) = outpath.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            entry
+                .unpack(&outpath)
+                .map_err(|e| ArxivToPromptError::Archive(e.to_string()))?;
+        }
+    }
+    Ok(())
 }
 
 /// Safely unpack a tarball (possibly gzipped) into `dest_dir`.
@@ -150,121 +280,100 @@ fn is_gzip(bytes: &[u8]) -> bool {
 ///
 /// Safety limit: the sum of entry sizes cannot exceed `max_source_bytes`.
 pub fn unpack_tarball(bytes: &[u8], dest_dir: &Path, max_source_bytes: u64) -> Result<()> {
-    use std::path::Component;
-
     fs::create_dir_all(dest_dir)?;
-
-    let mut total: u64 = 0;
 
     if is_gzip(bytes) {
         let dec = flate2::read::GzDecoder::new(std::io::Cursor::new(bytes));
-        let mut ar = tar::Archive::new(dec);
-
-        for entry in ar
-            .entries()
-            .map_err(|e| ArxivToPromptError::Archive(e.to_string()))?
-        {
-            let mut entry = entry.map_err(|e| ArxivToPromptError::Archive(e.to_string()))?;
-
-            // Reject symlinks/hardlinks and other special entries.
-            let et = entry.header().entry_type();
-            if et.is_symlink() || et.is_hard_link() {
-                continue;
-            }
-
-            let path = entry
-                .path()
-                .map_err(|e| ArxivToPromptError::Archive(e.to_string()))?
-                .into_owned();
-
-            // Disallow absolute / traversal paths.
-            if path.is_absolute()
-                || path
-                    .components()
-                    .any(|c| matches!(c, Component::ParentDir | Component::Prefix(_)))
-            {
-                continue;
-            }
-
-            let outpath = dest_dir.join(&path);
-
-            if et.is_dir() {
-                fs::create_dir_all(&outpath)?;
-                continue;
-            }
-
-            if et.is_file() {
-                total = total
-                    .checked_add(entry.size())
-                    .ok_or_else(|| ArxivToPromptError::Archive("size overflow".into()))?;
-                if total > max_source_bytes {
-                    return Err(ArxivToPromptError::Archive(format!(
-                        "decompressed archive exceeds limit ({total} > {max_source_bytes})"
-                    )));
-                }
-
-                if let Some(parent) = outpath.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-
-                entry
-                    .unpack(&outpath)
-                    .map_err(|e| ArxivToPromptError::Archive(e.to_string()))?;
-            }
-        }
-    } else {
-        let mut ar = tar::Archive::new(std::io::Cursor::new(bytes));
-        for entry in ar
-            .entries()
-            .map_err(|e| ArxivToPromptError::Archive(e.to_string()))?
-        {
-            let mut entry = entry.map_err(|e| ArxivToPromptError::Archive(e.to_string()))?;
-
-            let et = entry.header().entry_type();
-            if et.is_symlink() || et.is_hard_link() {
-                continue;
-            }
-
-            let path = entry
-                .path()
-                .map_err(|e| ArxivToPromptError::Archive(e.to_string()))?
-                .into_owned();
-
-            if path.is_absolute()
-                || path
-                    .components()
-                    .any(|c| matches!(c, Component::ParentDir | Component::Prefix(_)))
-            {
-                continue;
-            }
-
-            let outpath = dest_dir.join(&path);
-
-            if et.is_dir() {
-                fs::create_dir_all(&outpath)?;
-                continue;
-            }
-
-            if et.is_file() {
-                total = total
-                    .checked_add(entry.size())
-                    .ok_or_else(|| ArxivToPromptError::Archive("size overflow".into()))?;
-                if total > max_source_bytes {
-                    return Err(ArxivToPromptError::Archive(format!(
-                        "decompressed archive exceeds limit ({total} > {max_source_bytes})"
-                    )));
-                }
-
-                if let Some(parent) = outpath.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-
-                entry
-                    .unpack(&outpath)
-                    .map_err(|e| ArxivToPromptError::Archive(e.to_string()))?;
-            }
-        }
+        let mut archive = tar::Archive::new(dec);
+        return unpack_archive(&mut archive, dest_dir, max_source_bytes);
     }
 
-    Ok(())
+    let mut archive = tar::Archive::new(std::io::Cursor::new(bytes));
+    unpack_archive(&mut archive, dest_dir, max_source_bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn append_raw_path_entry(builder: &mut tar::Builder<&mut Vec<u8>>, path: &str, data: &[u8]) {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(data.len() as u64);
+        header.set_mode(0o644);
+        header.set_entry_type(tar::EntryType::Regular);
+        header.set_cksum();
+
+        let path_bytes = path.as_bytes();
+        assert!(path_bytes.len() < 100, "path too long for ustar name field");
+        {
+            let raw = header.as_mut_bytes();
+            raw[..100].fill(0);
+            raw[..path_bytes.len()].copy_from_slice(path_bytes);
+
+            raw[148..156].fill(b' ');
+            let checksum: u32 = raw.iter().map(|b| *b as u32).sum();
+            let checksum_field = format!("{checksum:06o}\0 ");
+            raw[148..156].copy_from_slice(checksum_field.as_bytes());
+        }
+
+        builder
+            .append(&header, data)
+            .expect("append raw-path entry");
+    }
+
+    #[test]
+    fn cache_validity_requires_marker_and_tex_files() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let root = dir.path();
+
+        // Marker without tex is incomplete.
+        fs::write(root.join(COMPLETE_MARKER), b"ok\n").expect("write marker");
+        assert!(!is_cache_complete(root));
+
+        // Marker + tex is complete.
+        fs::write(root.join("main.tex"), "\\documentclass{article}\n").expect("write tex");
+        assert!(is_cache_complete(root));
+
+        // Tex without marker is incomplete.
+        fs::remove_file(root.join(COMPLETE_MARKER)).expect("remove marker");
+        assert!(!is_cache_complete(root));
+    }
+
+    #[test]
+    fn unpack_tarball_rejects_traversal_entries() {
+        let mut archive_bytes = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut archive_bytes);
+            let data = b"evil";
+            append_raw_path_entry(&mut builder, "../evil.tex", data);
+            builder.finish().expect("finish archive");
+        }
+
+        let out = tempfile::TempDir::new().expect("temp dir");
+        let err = unpack_tarball(&archive_bytes, out.path(), 1024).expect_err("must reject");
+        assert!(matches!(err, ArxivToPromptError::Archive(_)));
+        assert!(err.to_string().contains("unsafe path"));
+    }
+
+    #[test]
+    fn unpack_tarball_rejects_link_entries() {
+        let mut archive_bytes = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut archive_bytes);
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Symlink);
+            header.set_size(0);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder
+                .append_link(&mut header, "linked.tex", "target.tex")
+                .expect("append symlink entry");
+            builder.finish().expect("finish archive");
+        }
+
+        let out = tempfile::TempDir::new().expect("temp dir");
+        let err = unpack_tarball(&archive_bytes, out.path(), 1024).expect_err("must reject");
+        assert!(matches!(err, ArxivToPromptError::Archive(_)));
+        assert!(err.to_string().contains("link entry"));
+    }
 }

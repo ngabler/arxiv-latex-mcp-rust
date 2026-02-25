@@ -8,7 +8,7 @@ use crate::error::{ArxivToPromptError, Result};
 pub fn list_sections(latex: &str) -> Vec<String> {
     // NOTE: This intentionally matches only \section (not subsections), like the Python helper.
     // It also matches \section*{...}.
-    let re = Regex::new(r"\\section\*?\{([^}]+)\}").expect("valid regex");
+    let re = Regex::new(r"\\section\*?(?:\[[^\]]*\])?\{([^}]+)\}").expect("valid regex");
     re.captures_iter(latex)
         .filter_map(|cap| cap.get(1).map(|m| m.as_str().trim().to_string()))
         .collect()
@@ -41,8 +41,8 @@ fn parse_section_tree(latex: &str) -> SectionTree {
     // and captures the command name + the {...} title.
     //
     // This is a pragmatic regex; it does not handle nested braces inside titles.
-    let re =
-        Regex::new(r"\\(section|subsection|subsubsection)\*?\{([^}]+)\}").expect("valid regex");
+    let re = Regex::new(r"\\(section|subsection|subsubsection)\*?(?:\[[^\]]*\])?\{([^}]+)\}")
+        .expect("valid regex");
 
     let mut headings: Vec<Heading> = Vec::new();
     for cap in re.captures_iter(latex) {
@@ -182,6 +182,18 @@ mod tests {
     }
 
     #[test]
+    fn list_sections_supports_optional_short_title() {
+        let tex = r#"\section[Intro short]{Introduction}
+\section*{Methods}
+"#;
+        let secs = list_sections(tex);
+        assert_eq!(
+            secs,
+            vec!["Introduction".to_string(), "Methods".to_string()]
+        );
+    }
+
+    #[test]
     fn extract_by_simple_name_first_match_any_level() {
         let tex = r#"\section{Intro}
 Intro text.
@@ -210,5 +222,17 @@ Methods BG.
         assert!(got.starts_with("\\subsection{Background}"));
         assert!(got.contains("Methods BG"));
         assert!(!got.contains("Intro BG"));
+    }
+
+    #[test]
+    fn extract_section_supports_optional_short_title() {
+        let tex = r#"\section[Intro short]{Introduction}
+Intro text.
+\subsection[Bg short]{Background}
+BG text.
+"#;
+        let got = extract_section(tex, "Background").unwrap().unwrap();
+        assert!(got.starts_with("\\subsection[Bg short]{Background}"));
+        assert!(got.contains("BG text."));
     }
 }
